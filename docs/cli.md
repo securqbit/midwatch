@@ -308,7 +308,7 @@ disabled automatically. Field names are stable.
 | `kind` | string | `interception`, `censorship` or `posture`. The first two drive the score and the verdict; `posture` drives neither. |
 | `level` | object | Omitted if the module produced no level. |
 | `level.score` | number | 0–4 position on the ladder. |
-| `level.code` | string | `L2`, `D4`, `H0`, `E1`, `C3`, `T2`, or an inconclusive `L?` / `C?` / `T?`. |
+| `level.code` | string | `L2`, `D4`, `H0`, `E1`, `C3`, `T2`, or an inconclusive `L?` / `D?` / `C?` / `T?`. |
 | `level.name` | string | Short name for the level. |
 | `level.summary` | string | Prose explanation. |
 | `sections` | array | Evidence tables. Omitted when empty. |
@@ -351,7 +351,7 @@ module could not gather enough evidence to judge.
 | Module | Codes |
 |---|---|
 | `tls` | `L0` no interception · `L1` metadata visibility · `L2` selective decryption · `L3` full decryption via an installed root · `L4` untrusted interception · `L?` inconclusive (no handshake completed) |
-| `dns` | `D0` clean · `D1` resolver lock-in · `D2` transparent redirection · `D3` answer manipulation · `D4` answer forgery · `D?` inconclusive (a tunnel answered port 53, so the network's DNS was never reached) |
+| `dns` | `D0` clean · `D1` resolver lock-in · `D2` transparent redirection · `D3` answer manipulation · `D4` answer forgery · `D?` inconclusive (a tunnel answered port 53, or lock-in was measured only through a tunnel, so the network's DNS was never reached) |
 | `http` | `H0` no tampering · `H1` transparent proxying · `H2` response substitution · `H3` content interception |
 | `egress` | `E0` open egress · `E1` partially filtered · `E2` privacy protocols filtered · `E3` web-only egress |
 | `comms` | `C0` unrestricted · `C1` calls degraded · `C2` selective blocking · `C3` private messengers blocked, or communication heavily restricted · `C4` communication intercepted · `C?` inconclusive (the control endpoint was unreachable, so this machine may simply be offline) |
@@ -378,7 +378,7 @@ Note that `C3` covers three shapes at the same rung, distinguished by
 | *Private messaging blocked* | At least one end-to-end encrypted service is unreachable, without the blocking being that neatly shaped. Losing Signal does not become a mild event because Discord was blocked alongside it. |
 | *Communication heavily restricted* | Half or more of the services are unreachable, whatever their encryption. |
 
-The `L?`, `C?` and `T?` codes carry a level score of `0`, so an inconclusive
+The `L?`, `D?`, `C?` and `T?` codes carry a level score of `0`, so an inconclusive
 module never inflates the verdict — but it does not clear the network either.
 
 ## Findings
@@ -407,13 +407,13 @@ Finding IDs are stable and safe to match on in automation.
 | `dns.transparent-redirect` | high, or **info** when a tunnel owns the default route | A query to an unroutable documentation address was answered. Behind a tunnel this is its resolver doing its job, so it is recorded as informational and the level becomes `D?` rather than `D2`. |
 | `dns.nxdomain-hijack` | high | A random, impossible hostname resolved to a real address. |
 | `dns.sinkholed` | high | A public site resolved to a private, loopback, CGNAT or documentation address. |
-| `dns.query-rewritten` | medium | 0x20 capitalisation was normalised, so the query was parsed and regenerated in flight. |
-| `dns.no-dnssec` | medium | A domain with deliberately broken signatures still resolved. |
+| `dns.query-rewritten` | medium, or **info** when that resolver is reached through a tunnel | 0x20 capitalisation was normalised, so the query was parsed and regenerated in flight. Through a tunnel this is the tunnel's resolver, and the level becomes `D?` rather than `D1`. |
+| `dns.no-dnssec` | medium, or **info** when that resolver is reached through a tunnel | A domain with deliberately broken signatures still resolved. Through a tunnel this is the tunnel's resolver, and the level becomes `D?` rather than `D1`. |
 | `dns.encrypted-blocked` | medium, or **info** behind a tunnel | Every DoT and DoH endpoint was unreachable while port 53 works. |
 | `dns.forced-resolver` | medium, or **info** behind a tunnel | Every public resolver was unreachable on port 53 while the network's own resolver answers. |
 | `dns.udp53-filtered` | medium, or **info** behind a tunnel | Resolvers that ignore a UDP query on port 53 answer the same question over TCP. |
-| `dns.encrypted-partial` | low | Some, but not all, encrypted resolvers were unreachable. |
-| `dns.public-resolvers-blocked` | low | Some, but not all, public resolvers were unreachable on port 53. |
+| `dns.encrypted-partial` | low, or **info** behind a tunnel | Some, but not all, encrypted resolvers were unreachable. |
+| `dns.public-resolvers-blocked` | low, or **info** behind a tunnel | Some, but not all, public resolvers were unreachable on port 53. |
 
 ### `http`
 

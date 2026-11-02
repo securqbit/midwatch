@@ -18,6 +18,7 @@ package netpath
 
 import (
 	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -49,9 +50,23 @@ func (p Path) Describe() string {
 // whether it is a tunnel. A zero Path means the question could not be answered,
 // which callers must treat as "no tunnel known", never as "tunnel present".
 func Detect() Path {
+	return Toward("1.1.1.1")
+}
+
+// Toward reports which interface would carry traffic to one address. A split
+// tunnel routes only part of the address space through the VPN, so whether a
+// given resolver is reached through the tunnel is a question about that
+// resolver, not about the default route. Only IP literals are accepted: a
+// hostname would need a lookup, and the lookup is what is being audited. A zero
+// Path means the question could not be answered.
+func Toward(ip string) Path {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return Path{}
+	}
 	// A connected UDP socket sends nothing; it only makes the kernel perform
 	// the route lookup and pick the source address it would really use.
-	conn, err := net.Dial("udp4", "1.1.1.1:53")
+	conn, err := net.Dial("udp", netip.AddrPortFrom(addr, 53).String())
 	if err != nil {
 		return Path{}
 	}

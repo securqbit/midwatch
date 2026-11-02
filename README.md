@@ -295,11 +295,17 @@ burying the findings that matter.
 
 So a tunnel in the path is named in a `path` row, and the findings that describe
 **policy** are attributed to it and recorded as informational: a closed udp/443,
-a blocked encrypted resolver, a port 53 answered by the tunnel's own resolver, or
-a messenger the tunnel declines to carry.
-DNS drops to `D?` *inconclusive* rather than `D2` in that case, because a query
-answered by the tunnel never reached the network being audited — calling that
-network clean would be as wrong as calling it hostile.
+a blocked or partly blocked encrypted or public resolver, a port 53 answered by
+the tunnel's own resolver, a resolver that does not validate DNSSEC or that
+regenerates queries, or a messenger the tunnel declines to carry.
+DNS drops to `D?` *inconclusive* rather than `D2` or `D1` in that case, because a
+query answered or constrained by the tunnel never reached the network being
+audited — calling that network clean would be as wrong as calling it hostile.
+
+Whose resolver it is is decided per resolver, by the route to it. A split tunnel
+can leave the network's own resolver outside the tunnel, and what that resolver
+does is still the network's: it keeps its full severity and can still grade the
+network `D1`.
 
 Findings about **answer integrity** are never downgraded: forged addresses,
 NXDOMAIN hijacking, sinkholing, a DoT certificate that does not validate and a

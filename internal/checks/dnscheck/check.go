@@ -27,6 +27,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -64,14 +65,33 @@ type state struct {
 	pathName string
 	tunneled bool
 
+	// route looks up which interface carries traffic to one address. It is
+	// netpath.Toward outside tests. routes caches throughTunnel by host, so a
+	// resolver consulted for several findings costs one route lookup.
+	route  func(ip string) netpath.Path
+	routes map[string]bool
+
 	redirected   bool // port 53 answered by something that cannot be the real server
 	forged       bool // a canary hostname resolved to the wrong address
 	forgeLogged  bool // a forgery finding has already been recorded
 	hijacked     bool // NXDOMAIN turned into an address
-	rewritten    bool // query itself was modified in flight
-	lockedIn     bool // encrypted DNS blocked, or off-network DNS is unreachable
-	noDNSSEC     bool // resolver does not validate
+	rewritten    bool // query itself was modified in flight, by any resolver
+	lockedIn     bool // encrypted DNS blocked, or off-network DNS is unreachable, from anywhere
+	noDNSSEC     bool // the primary resolver does not validate
 	encryptedMTM bool // DoT endpoint presented a forged certificate
+
+	// The three signals above are D1 evidence, but only about whoever carried
+	// the query. networkLockIn records that at least one was measured on the
+	// network itself; tunnelLockIn that at least one was measured through a
+	// tunnel and so describes the tunnel instead. Off a tunnel every signal is
+	// the network's.
+	networkLockIn bool
+	tunnelLockIn  bool
+
+	// What the inconclusive summary may claim: that an anchor hostname came
+	// back with its real address, and that a broken signature was refused.
+	anchorsMatched  bool
+	dnssecValidated bool
 }
 
 // Run executes the DNS module.
@@ -85,6 +105,7 @@ func Run(ctx context.Context, opts Options) *report.Module {
 		c:      dnsx.NewClient(timeout),
 		system: SystemResolvers(),
 		opts:   opts,
+		route:  netpath.Toward,
 	}
 
 	s.reportPath()
@@ -234,6 +255,7 @@ func (s *state) checkReachability(ctx context.Context) {
 
 	if len(tcpOnly) > 0 {
 		s.lockedIn = true
+		s.noteLockIn(s.tunneled)
 		s.m.Add("dns.udp53-filtered", "Plain DNS is blocked over UDP but allowed over TCP",
 			s.policySeverity(report.SevMedium),
 			s.attribute("The same resolvers that ignore a UDP query on port 53 answer the identical question "+
@@ -252,6 +274,7 @@ func (s *state) checkReachability(ctx context.Context) {
 	// finding.
 	case publicTotal > 0 && !s.hasControl && systemWorks:
 		s.lockedIn = true
+		s.noteLockIn(s.tunneled)
 		s.m.Add("dns.forced-resolver", "You cannot use any resolver but this network's",
 			s.policySeverity(report.SevMedium),
 			s.attribute("Every independent resolver tested was unreachable, over UDP and TCP alike, while the "+
@@ -262,10 +285,11 @@ func (s *state) checkReachability(ctx context.Context) {
 			fmt.Sprintf("%d of %d public resolvers unreachable", len(unreachable), publicTotal),
 			"blocked: "+strings.Join(unreachable, ", "))
 	case len(unreachable) > 0:
-		s.m.Add("dns.public-resolvers-blocked", "Some public resolvers are unreachable", report.SevLow,
-			"Part of the independent resolver ecosystem cannot be reached from this network. That narrows "+
-				"the set of vantage points available to cross-check an answer against, which is the only "+
-				"defence you have against a resolver that lies.",
+		s.m.Add("dns.public-resolvers-blocked", "Some public resolvers are unreachable",
+			s.policySeverity(report.SevLow),
+			s.attribute("Part of the independent resolver ecosystem cannot be reached from this network. "+
+				"That narrows the set of vantage points available to cross-check an answer against, which "+
+				"is the only defence you have against a resolver that lies."),
 			"blocked: "+strings.Join(unreachable, ", "))
 	}
 }
@@ -301,13 +325,18 @@ func (s *state) reportConfiguration() {
 	for _, r := range s.system {
 		host := r.Host()
 		note := "configured for this host"
-		if ip := net.ParseIP(host); ip != nil {
-			switch {
-			case ip.IsLoopback():
-				note = "loopback — a local resolver or filtering daemon is in the path"
-			case ip.IsPrivate():
-				note = "on the local network — the operator of this LAN sees every lookup"
-			}
+		ip := net.ParseIP(host)
+		switch {
+		case ip != nil && ip.IsLoopback():
+			note = "loopback — a local resolver or filtering daemon is in the path"
+		// Behind a tunnel a private address is usually the VPN's own resolver,
+		// not this LAN's, so the route decides whose resolver it is.
+		case s.tunneled && s.throughTunnel(r):
+			note = "reached through " + s.pathName + ", the tunnel — its operator sees every lookup"
+		case s.tunneled:
+			note = "reached outside the tunnel — this network carries every lookup to it"
+		case ip != nil && ip.IsPrivate():
+			note = "on the local network — the operator of this LAN sees every lookup"
 		}
 		s.m.Row("configuration", report.StatusInfo, "system resolver", host, note)
 	}
@@ -340,7 +369,15 @@ func (s *state) reportPath() {
 // certificate — are deliberately not routed through here, because fabricated
 // answers matter whoever produces them.
 func (s *state) policySeverity(network report.Severity) report.Severity {
-	if s.tunneled {
+	return s.policySeverityVia(s.tunneled, network)
+}
+
+// policySeverityVia is policySeverity for a finding about one resolver, where
+// what matters is whether that resolver is reached through the tunnel, not
+// whether a tunnel exists: a split tunnel can leave the network's own resolver
+// outside it, and what that resolver does is the network's.
+func (s *state) policySeverityVia(viaTunnel bool, network report.Severity) report.Severity {
+	if viaTunnel {
 		return report.SevInfo
 	}
 	return network
@@ -348,12 +385,63 @@ func (s *state) policySeverity(network report.Severity) report.Severity {
 
 // attribute appends the tunnel caveat to a policy finding's detail.
 func (s *state) attribute(detail string) string {
-	if !s.tunneled {
+	return s.attributeVia(s.tunneled, detail)
+}
+
+// attributeVia is attribute for a finding about one resolver.
+func (s *state) attributeVia(viaTunnel bool, detail string) string {
+	if !viaTunnel {
 		return detail
 	}
 	return detail + " The default route belongs to " + s.pathName + ", a tunnel, so this describes the " +
 		"tunnel operator's policy rather than the network's. Re-run with the tunnel disconnected to " +
 		"judge the network itself."
+}
+
+// throughTunnel reports whether queries to r are carried by the tunnel, and so
+// describe it rather than the network. Off a tunnel nothing is. A link-local
+// resolver is on this link by definition; a loopback one is local software
+// whose upstream leaves by the default route; a DoH URL or any address whose
+// route cannot be determined also follows the default route, which is the
+// tunnel. Everything else is decided by the kernel's route to that address.
+func (s *state) throughTunnel(r dnsx.Resolver) bool {
+	if !s.tunneled {
+		return false
+	}
+	host, _, _ := strings.Cut(r.Host(), "%")
+	if via, ok := s.routes[host]; ok {
+		return via
+	}
+	via := true
+	if addr, err := netip.ParseAddr(host); err == nil {
+		switch {
+		case addr.IsLinkLocalUnicast():
+			via = false
+		case addr.IsLoopback():
+			via = true
+		default:
+			route := s.route
+			if route == nil {
+				route = netpath.Toward
+			}
+			p := route(host)
+			via = p.Interface == "" || p.Tunneled
+		}
+	}
+	if s.routes == nil {
+		s.routes = map[string]bool{}
+	}
+	s.routes[host] = via
+	return via
+}
+
+// noteLockIn records D1 evidence against whoever carried the query.
+func (s *state) noteLockIn(viaTunnel bool) {
+	if viaTunnel {
+		s.tunnelLockIn = true
+	} else {
+		s.networkLockIn = true
+	}
 }
 
 // checkBlackhole asks a documentation-range address for a record. Nothing
@@ -488,6 +576,7 @@ func (s *state) checkAnchors(ctx context.Context) {
 			s.m.Row("answer integrity", report.StatusWarn, label,
 				dnsx.RcodeString(res.msg.Rcode), "no address returned for a name that always resolves")
 		case anyContained(got, a.IPs):
+			s.anchorsMatched = true
 			s.m.Row("answer integrity", report.StatusOK, label, strings.Join(got, " "), "")
 		default:
 			s.forged = true
@@ -580,6 +669,12 @@ func (s *state) checkCaseEcho(ctx context.Context) {
 	}
 	results := s.fanOut(ctx, resolvers, queries)
 
+	type rewrite struct {
+		r              dnsx.Resolver
+		sent, received string
+		viaTunnel      bool
+	}
+	var rewrites []rewrite
 	for i, r := range resolvers {
 		res := results[i]
 		label := "question echo via " + r.Host()
@@ -595,18 +690,33 @@ func (s *state) checkCaseEcho(ctx context.Context) {
 		if strings.EqualFold(echoed, asked[i]) {
 			s.m.Row("query integrity", report.StatusWarn, label, "case normalised",
 				"asked "+asked[i]+", got "+echoed)
-			if s.rewritten {
-				continue
-			}
-			s.rewritten = true
-			s.m.Add("dns.query-rewritten", "Your DNS queries are rewritten in transit", report.SevMedium,
-				"The question was returned with different capitalisation than it was sent with. A resolver "+
-					"copies the question section byte for byte, so the query was parsed and regenerated by "+
-					"something in between. That device is in a position to read, log and alter every lookup, "+
-					"and its rewriting also strips the 0x20 entropy that protects you from cache poisoning.",
-				"sent "+asked[i]+", received "+echoed+" via "+r.Host())
+			via := s.throughTunnel(r)
+			s.noteLockIn(via)
+			rewrites = append(rewrites, rewrite{r, asked[i], echoed, via})
 		}
 	}
+	if len(rewrites) == 0 {
+		return
+	}
+
+	// One finding, and the network's rewrite outranks the tunnel's: a split
+	// tunnel can leave the network's resolver outside it, and that must not be
+	// reported as the tunnel's just because the tunnel's resolver came first.
+	w := rewrites[0]
+	for _, c := range rewrites {
+		if !c.viaTunnel {
+			w = c
+			break
+		}
+	}
+	s.rewritten = true
+	s.m.Add("dns.query-rewritten", "Your DNS queries are rewritten in transit",
+		s.policySeverityVia(w.viaTunnel, report.SevMedium),
+		s.attributeVia(w.viaTunnel, "The question was returned with different capitalisation than it was "+
+			"sent with. A resolver copies the question section byte for byte, so the query was parsed and "+
+			"regenerated by something in between. That device is in a position to read, log and alter every "+
+			"lookup, and its rewriting also strips the 0x20 entropy that protects you from cache poisoning."),
+		"sent "+w.sent+", received "+w.received+" via "+w.r.Host())
 }
 
 // checkControlDivergence compares system answers against an independent
@@ -702,15 +812,19 @@ func (s *state) checkDNSSEC(ctx context.Context) {
 	case err != nil:
 		s.m.Row("dnssec", report.StatusSkip, "bad-signature domain", "no answer", compactErr(err))
 	case msg.Rcode == dnsx.RcodeServFail:
+		s.dnssecValidated = true
 		s.m.Row("dnssec", report.StatusOK, "bad-signature domain", "SERVFAIL", "signatures are validated")
 	case len(msg.IPs()) > 0:
 		s.noDNSSEC = true
+		via := s.throughTunnel(resolver)
+		s.noteLockIn(via)
 		s.m.Row("dnssec", report.StatusWarn, "bad-signature domain", strings.Join(msg.IPStrings(), " "),
 			"a domain with broken DNSSEC still resolved")
-		s.m.Add("dns.no-dnssec", "Your resolver does not validate DNSSEC", report.SevMedium,
-			"A domain published with deliberately invalid signatures resolved successfully, so this "+
-				"resolver is not checking them. Nothing downstream will notice if answers are tampered "+
-				"with, which is the precondition every DNS spoofing attack relies on.",
+		s.m.Add("dns.no-dnssec", "Your resolver does not validate DNSSEC",
+			s.policySeverityVia(via, report.SevMedium),
+			s.attributeVia(via, "A domain published with deliberately invalid signatures resolved "+
+				"successfully, so this resolver is not checking them. Nothing downstream will notice if "+
+				"answers are tampered with, which is the precondition every DNS spoofing attack relies on."),
 			dnssecFailedProbe+" resolved via "+resolver.Host())
 	default:
 		s.m.Row("dnssec", report.StatusInfo, "bad-signature domain", dnsx.RcodeString(msg.Rcode), "")
@@ -802,6 +916,7 @@ func (s *state) checkEncrypted(ctx context.Context) {
 
 	if blocked >= len(EncryptedResolvers) {
 		s.lockedIn = true
+		s.noteLockIn(s.tunneled)
 		s.m.Add("dns.encrypted-blocked", "Encrypted DNS is blocked on this network",
 			s.policySeverity(report.SevMedium),
 			s.attribute("Every DNS-over-TLS and DNS-over-HTTPS endpoint tested was unreachable while "+
@@ -809,13 +924,18 @@ func (s *state) checkEncrypted(ctx context.Context) {
 				"a deliberate configuration: it requires your lookups to stay visible."),
 			fmt.Sprintf("%d of %d encrypted resolvers unreachable", blocked, len(EncryptedResolvers)))
 	} else if blocked > 0 {
-		s.m.Add("dns.encrypted-partial", "Some encrypted DNS endpoints are blocked", report.SevLow,
-			"Part of the encrypted DNS ecosystem is unreachable here. That is often filtering by address "+
-				"rather than a general policy, but it does narrow your private options.",
+		s.m.Add("dns.encrypted-partial", "Some encrypted DNS endpoints are blocked",
+			s.policySeverity(report.SevLow),
+			s.attribute("Part of the encrypted DNS ecosystem is unreachable here. That is often filtering by "+
+				"address rather than a general policy, but it does narrow your private options."),
 			fmt.Sprintf("%d of %d encrypted resolvers unreachable", blocked, len(EncryptedResolvers)))
 	}
 }
 
+// deriveLevel places the module on its ladder. Lock-in is graded against
+// whoever was measured: evidence gathered on the network makes D1, while the
+// same evidence gathered through a tunnel describes the tunnel and leaves the
+// network unjudged.
 func (s *state) deriveLevel() {
 	switch {
 	case s.forged || s.encryptedMTM:
@@ -831,27 +951,69 @@ func (s *state) deriveLevel() {
 			"Port 53 is intercepted and answered locally regardless of which resolver you configure. "+
 				"Answers still look correct, but every lookup is read and logged by this network, and "+
 				"the operator can change any of them at will.")
-	case s.rewritten || s.lockedIn || s.noDNSSEC:
+	case s.networkLockIn:
 		s.m.SetLevel(1, "D1", "Resolver lock-in",
 			"Answers are intact, but you have little choice about who gives them to you. Independent "+
 				"resolvers are unreachable, encrypted DNS is unavailable, queries are regenerated in "+
 				"flight, or nothing validates the signatures that would reveal tampering.")
-	case s.redirected:
-		// Redirection through a tunnel. The answers checked out, but the
-		// network's own DNS behaviour is invisible from inside the tunnel:
-		// its resolver answered everything before the network ever saw it.
-		// Claiming the network is clean would be as wrong as claiming it
-		// intercepts, so this is the inconclusive case, scored at zero.
-		s.m.SetLevel(0, "D?", "Inconclusive",
-			"Port 53 is answered by "+s.pathName+", the tunnel carrying this machine's traffic, so the "+
-				"queries never reached the network being audited and its DNS behaviour could not be "+
-				"judged. The answers that came back were themselves consistent and correctly signed. "+
-				"Re-run with the tunnel disconnected to measure the network.")
+	case s.tunneled && (s.redirected || s.tunnelLockIn):
+		// The tunnel's resolver answered or the tunnel's policy shaped what
+		// could be reached, so the network's own DNS behaviour is invisible
+		// from inside it. Claiming the network is clean would be as wrong as
+		// claiming it intercepts, so this is the inconclusive case, scored at
+		// zero.
+		s.m.SetLevel(0, "D?", "Inconclusive", s.inconclusiveSummary())
 	default:
 		s.m.SetLevel(0, "D0", "No DNS interception detected",
 			"Lookups reach the resolvers you chose, answers match independent vantage points, and "+
 				"encrypted DNS is available if you want it.")
 	}
+}
+
+// inconclusiveSummary explains a D? without claiming more than was checked:
+// what the tunnel's own DNS was seen to do, or, when it did nothing amiss, only
+// the verification that actually succeeded.
+func (s *state) inconclusiveSummary() string {
+	var b strings.Builder
+	if s.redirected {
+		b.WriteString("Port 53 is answered by " + s.pathName + ", the tunnel carrying this machine's traffic, " +
+			"so the queries never reached the network being audited and its DNS behaviour could not be judged.")
+	} else {
+		b.WriteString("Lookups travel inside " + s.pathName + ", the tunnel carrying this machine's traffic, " +
+			"so they never reached the network being audited and its DNS behaviour could not be judged.")
+	}
+	var traits []string
+	if s.lockedIn {
+		traits = append(traits, "restricts which resolvers can be reached")
+	}
+	if s.rewritten {
+		traits = append(traits, "regenerates queries in flight")
+	}
+	if s.noDNSSEC {
+		traits = append(traits, "does not validate DNSSEC")
+	}
+	switch {
+	case len(traits) > 0:
+		b.WriteString(" The tunnel's own DNS " + prose(traits) + ", which describes the tunnel rather than " +
+			"the network.")
+	case s.anchorsMatched && s.dnssecValidated:
+		b.WriteString(" The answers that came back were themselves consistent and correctly signed.")
+	case s.anchorsMatched:
+		b.WriteString(" The answers that came back were themselves consistent.")
+	}
+	b.WriteString(" Re-run with the tunnel disconnected to measure the network.")
+	return b.String()
+}
+
+// prose joins items as a sentence would: "a", "a and b", "a, b and c".
+func prose(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
 // blackholeTimeout bounds a probe whose expected outcome is silence: a device

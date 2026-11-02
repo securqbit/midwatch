@@ -52,6 +52,27 @@ func TestDetectIsConsistent(t *testing.T) {
 	}
 }
 
+// Loopback is routed on every host the tests run on, and is never a tunnel.
+func TestTowardLoopbackIsNotTunnel(t *testing.T) {
+	p := Toward("127.0.0.1")
+	if p.Interface == "" {
+		t.Fatal("Toward(127.0.0.1) found no interface")
+	}
+	if p.Tunneled {
+		t.Errorf("Toward(127.0.0.1) = %+v, loopback reported as a tunnel", p)
+	}
+}
+
+// A hostname would need a DNS lookup, which is exactly what the caller is
+// auditing, so anything but an IP literal must come back as a zero Path.
+func TestTowardRejectsNonLiterals(t *testing.T) {
+	for _, in := range []string{"", "not-an-ip", "dns.google", "https://dns.quad9.net/dns-query"} {
+		if p := Toward(in); p != (Path{}) {
+			t.Errorf("Toward(%q) = %+v, want the zero Path", in, p)
+		}
+	}
+}
+
 func TestDescribe(t *testing.T) {
 	if got := (Path{}).Describe(); got != "unknown" {
 		t.Errorf("zero Path Describe() = %q, want %q", got, "unknown")
